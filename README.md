@@ -4,6 +4,99 @@ A fixed-point RTL inference baseline and verification flow for the wildlife audi
 
 The original notebook reports training, but the folder did not include its `.pth` checkpoint, training/test `.npy` data, or any exported model parameters. The RTL is therefore verified against the included deterministic fixture, not against the trained wildlife model. Use `tools/export_checkpoint.py` with the actual checkpoint and one preprocessed sample to create production parameter files.
 
+## Start here
+
+This repo turns one audio feature image into one of seven wildlife sound classes. The model first finds patterns in the input, then gives each class a score. The class with the highest score is the prediction.
+
+A few terms used below:
+
+| Term | Plain-language meaning |
+| --- | --- |
+| BNN | A neural network that stores many convolution weights as either +1 or -1 to reduce model storage and simplify math. |
+| RTL | Verilog/SystemVerilog code that describes digital hardware. |
+| Inference | Running the trained model to make a prediction. This repo covers inference, not model training. |
+| Feature map | The values a convolution stage produces; each map highlights patterns it found. |
+| Fixed point / Q12 | Numbers stored as integers with 12 fractional bits. For example, integer 4096 represents real number 1.0. |
+| BN folding | Combining batch normalization into convolution weights and bias so the hardware does not need a separate BN block. |
+
+### Project flow
+
+```mermaid
+flowchart LR
+    A["Training notebook and checkpoint"] --> B["Checkpoint exporter<br/>fold BN and quantize"]
+    C["Preprocessed sample"] --> B
+    B --> D["Hex parameter and input files"]
+    D --> E["RTL accelerator"]
+    E --> F["Seven class scores and predicted class"]
+    G["Independent integer reference"] --> H["Expected scores"]
+    E --> I["RTL simulation"]
+    H --> I
+```
+
+The checkpoint and sample are not included in this checkout. The included simulation fixture gives the RTL a small deterministic input and parameter set so the whole data path can still be checked.
+
+### Neural-network block diagram
+
+```mermaid
+flowchart LR
+    A["Input feature image<br/>1 × 64 × 401"] --> B["Conv1<br/>3×3, 32 maps<br/>ordinary weights + BN + ReLU"]
+    B --> C["Conv2<br/>3×3, 32 maps<br/>binary weights + BN + sign"]
+    C --> D["Max pool 2×2"]
+    D --> E["Conv3<br/>3×3, 64 maps<br/>binary weights + BN + sign"]
+    E --> F["Conv4<br/>3×3, 64 maps<br/>binary weights + BN + sign"]
+    F --> G["Max pool 2×2"]
+    G --> H["Global average<br/>one value per map"]
+    H --> J["Fully connected<br/>64 inputs → 7 scores"]
+    J --> K["Predicted class<br/>highest score"]
+```
+
+Each convolution looks at a 3×3 neighborhood. The first layer keeps ordinary learned weights. The next three layers use +1/-1 weights. Pooling reduces the image size, and global average pooling turns each of the final 64 maps into one number for the seven-class output layer.
+
+### Hardware interface block diagram
+
+```mermaid
+flowchart TB
+    HOST["Testbench or host"] -->|"in_we, in_addr, in_data"| IMEM["Input memory<br/>inside bnn_accel_top"]
+    HOST -->|"start"| CTRL["Controller / state machine"]
+    IMEM --> C1["Conv1 datapath"]
+    C1 --> C2["Conv2 datapath"]
+    C2 --> P1["Pool1"]
+    P1 --> C3["Conv3 datapath"]
+    C3 --> C4["Conv4 datapath"]
+    C4 --> P2["Pool2"]
+    P2 --> GAP["Global average"]
+    GAP --> FC["7-class output layer"]
+    CTRL -. "coordinates stages" .-> C1
+    CTRL -.-> C2
+    CTRL -.-> P1
+    CTRL -.-> C3
+    CTRL -.-> C4
+    CTRL -.-> P2
+    CTRL -.-> GAP
+    CTRL -.-> FC
+    FC -->|"logit0…logit6, predicted_class"| HOST
+    CTRL -->|"busy, done"| HOST
+```
+
+To use the RTL, write one signed Q12 input value per clock at consecutive row-major addresses, pulse `start`, then wait until `done` is high. `busy` shows that inference is still running. The seven `logit` outputs are class scores; `predicted_class` is the index of the largest score.
+
+### Quick start
+
+1. Run `./sim/run_tests.sh` to check the RTL and memory utilities.
+2. Read [Network and numeric contract](#network-and-numeric-contract) for tensor sizes and number formats.
+3. If you have the trained `.pth` checkpoint and a preprocessed sample, follow [Export actual trained parameters](#export-actual-trained-parameters).
+4. Use the [notebook audit](docs/notebook_audit.md) to understand which original training and verification results should not be trusted.
+
+## Contents
+
+- [Repository layout](#repository-layout)
+- [Network and numeric contract](#network-and-numeric-contract)
+- [Run the verification](#run-the-verification)
+- [Export actual trained parameters](#export-actual-trained-parameters)
+- [Design size and throughput estimates](#design-size-and-throughput-estimates)
+- [Current limitations](#current-limitations)
+- [Notebook and source bugs found](#notebook-and-source-bugs-found)
+
 ## Repository layout
 
 ```text
@@ -46,6 +139,8 @@ b_fold[o]  = (b[o] - running_mean[o]) * s[o] + beta[o]
 For binary layers, `alpha[o] = mean(abs(W[o]))` and the stored multiplier is `alpha[o] * s[o]`; the RTL sums input values with ± signs and multiplies that sum by this folded coefficient. Dropout has no inference effect and is omitted.
 
 ## Run the verification
+
+This check compiles the hardware, runs it on the small included sample, and compares its seven scores with the independent Python calculation. It finishes in a few seconds on a typical development machine.
 
 Requirements for the RTL smoke test are Python 3 and Icarus Verilog (`iverilog`, `vvp`). The Python reference and fixture generator use only the standard library.
 
